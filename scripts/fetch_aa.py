@@ -101,9 +101,18 @@ def _looks_like_model_list(lst: Any) -> bool:
     head = lst[0]
     if not isinstance(head, dict):
         return False
-    # 新版载荷用 initialModels(slug + intelligenceIndex),
-    # 旧版载荷用 models(slug + modelCreatorId),两者都认。
-    return "slug" in head and ("intelligenceIndex" in head or "modelCreatorId" in head)
+    # 2026-10 版载荷: initialModels(slug + intelligenceIndex)
+    # 更早期载荷:      models(slug + modelCreatorId)
+    if "slug" in head and ("intelligenceIndex" in head or "modelCreatorId" in head):
+        return True
+    # 2026-12 版载荷: 条目不再带 slug(版本在 release.slug,变体档位在 suffix),
+    # 逐项评分收进 scores map。
+    rel = head.get("release")
+    return (
+        isinstance(rel, dict)
+        and "slug" in rel
+        and ("intelligenceIndex" in head or "scores" in head)
+    )
 
 
 def extract_models_from_page(html: str) -> list[dict[str, Any]]:
@@ -154,6 +163,85 @@ def extract_release_index(html: str) -> dict[str, Any]:
     return {"releases": releases, "variants": variant_map}
 
 
+# AA 2026-12 改版后,逐项评测分从 evaluations 顶层字段挪进 `scores` map,
+# 键名改成 benchmark slug(如 'humanitys-last-exam' / 'terminalbench-4-1')。
+# 这里把 scores 的键映射回本仓库 evaluations 的字段名;旧版载荷仍是顶层同名字段。
+SCORE_FIELD_MAP: list[tuple[str, str]] = [
+    ("terminalbenchHard", "terminalbench-hard"),
+    ("terminalbenchV21", "terminalbench-2-1"),
+    ("terminalBench40", "terminalbench-4-0"),
+    ("terminalBench41", "terminalbench-4-1"),
+    ("tau2", "tau2-bench"),
+    ("tauBanking", "tau3-banking"),
+    ("scicode", "scicode"),
+    ("lcr", "artificial-analysis-long-context-reasoning"),
+    ("omniscienceAccuracy", "omniscience-accuracy"),
+    ("omniscienceNonHallucination", "omniscience-non-hallucination"),
+    ("ifbench", "ifbench"),
+    ("hle", "humanitys-last-exam"),
+    ("hleDiamond", "hle-diamond"),
+    ("gpqa", "gpqa-diamond"),
+    ("critpt", "critpt"),
+    ("critptV2Hard", "critpt-v2-hard"),
+    ("apexAgents", "apex-agents-aa"),
+    ("itbenchSre", "itbench-aa"),
+    ("mmmuPro", "mmmu-pro"),
+    ("automationbench", "automationbench-aa"),
+    ("aaBriefcase", "aa-briefcase"),
+    ("gdpPdf", "gdp-pdf"),
+    ("frontiercode20", "frontiercode-2-0"),
+    ("frontiercode", "frontiercode"),
+    ("frontierphysics", "frontierphysics"),
+    ("terminalBenchScience", "terminal-bench-science"),
+    ("livecodebench", "livecodebench"),
+    ("aime2025", "aime-2025"),
+    ("mlcr", "mlcr-aa"),
+    ("aaAnalystAgent", "aa-analyst-agent"),
+    ("harveyLab", "harvey-lab-aa"),
+    ("aaCalendarbench", "aa-calendarbench"),
+    ("enterpriseOpsGym", "enterprise-ops-gym-aa"),
+    ("healthbench", "healthbench"),
+    ("healthbenchProfessional", "healthbench-professional"),
+    ("mka", "mka"),
+    ("aa3d", "aa-3d"),
+    ("vials", "vials-aa"),
+    ("code2video", "code2video-aa"),
+]
+# 注意: 新版 gdpval-aa-normalized 与旧 gdpvalNormalized 口径不同(数百~千分量级),
+# 不做映射,旧字段只从 legacy 顶层读。
+
+
+def _pick_eval(model: dict[str, Any], legacy_key: str, score_key: str | None) -> Any:
+    """Old payload: field lives on the model; new payload: inside `scores` map."""
+    value = model.get(legacy_key)
+    if value is None and legacy_key == "terminalbenchV21":
+        value = model.get("terminalBench21")  # 更早期版本的大小写变体
+    if value is not None:
+        return value
+    scores = model.get("scores")
+    if score_key and isinstance(scores, dict):
+        return scores.get(score_key)
+    return None
+
+
+def _suffix_slug(suffix: Any) -> str:
+    """'Medium, Default Fallback' -> 'medium'; 'Non-reasoning' -> 'non-reasoning'."""
+    if not suffix:
+        return ""
+    head = str(suffix).split(",")[0].strip().lower()
+    return re.sub(r"[^a-z0-9]+", "-", head).strip("-")
+
+
+def _slug_from_release(model: dict[str, Any]) -> str:
+    """2026-12 载荷没有逐条 slug: release.slug + 档位 suffix 拼一个候选 slug。"""
+    rel = model.get("release") or {}
+    base = rel.get("slug") or ""
+    s = _suffix_slug(model.get("suffix"))
+    if not s or s == "max":  # 旧版习惯: Max 档不带后缀
+        return base
+    return f"{base}-{s}"
+
+
 def _eval_total_tokens(eval_token_counts: Any) -> int | None:
     """Sum input+output tokens across all eval tasks (proxy for eval thoroughness)."""
     if not isinstance(eval_token_counts, dict):
@@ -166,16 +254,46 @@ def _eval_total_tokens(eval_token_counts: Any) -> int | None:
 
 
 def normalize(model: dict[str, Any], release_index: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Normalize one AA row into this repo's schema (tolerant of both AA payload shapes)."""
+    """Normalize one AA row into this repo's schema (tolerant of all AA payload shapes)."""
     index = release_index or {}
     releases = index.get("releases") or {}
     variants = index.get("variants") or {}
-    slug = model.get("slug")
+    slug = model.get("slug") or _slug_from_release(model)
     release = releases.get(slug) or releases.get(variants.get(slug) or "") or {}
     rel_creator = release.get("creator") or {}
 
     eval_tokens = _eval_total_tokens(model.get("evalTokenCounts"))
     is_estimated = model.get("intelligenceIndexIsEstimated")
+
+    evaluations: dict[str, Any] = {}
+    for field, score_key in SCORE_FIELD_MAP:
+        evaluations[field] = _pick_eval(model, field, score_key)
+    evaluations["intelligenceIndex"] = model.get("intelligenceIndex")
+    evaluations["intelligenceIndexIsEstimated"] = is_estimated
+    # AA 2026-10 改版后表格载荷不再含 codingIndex / agenticIndex,
+    # 保持字段存在(值为 None),前端据此自动隐藏对应列并重新归一综合分。
+    evaluations["codingIndex"] = model.get("codingIndex")
+    evaluations["agenticIndex"] = model.get("agenticIndex")
+    evaluations["omniscience"] = model.get("omniscience")
+    # 旧版字段,新版 scores 里的 gdpval-aa-normalized 口径不同,不混用
+    evaluations["gdpvalNormalized"] = model.get("gdpvalNormalized")
+
+    # 2026-12 新版性能字段(outputSpeed / timeToFirstToken / timeToFirstAnswerToken),
+    # 旧版是 performance 对象(medianOutputTokensPerSecond / ...)。
+    if isinstance(model.get("performance"), dict):
+        performance = model["performance"]
+    else:
+        performance = {
+            "medianOutputTokensPerSecond": model.get("outputSpeed"),
+            "medianTimeToFirstTokenSeconds": model.get("timeToFirstToken"),
+            "medianReasoningTimeSeconds": model.get("medianReasoningTimeSeconds"),
+            "timeToFirstAnswerTokenSeconds": model.get("timeToFirstAnswerToken"),
+        }
+
+    total_params = model.get("totalParameters")
+    if total_params is None and isinstance(model.get("parameters"), (int, float)):
+        # 2026-12 起只有 `parameters` 一个字段,单位是十亿(B),换成绝对参数量
+        total_params = model["parameters"] * 1e9
 
     return {
         "id": model.get("id") or slug,
@@ -192,33 +310,7 @@ def normalize(model: dict[str, Any], release_index: dict[str, Any] | None = None
             "color": model.get("modelCreatorColor"),
             "logo": model.get("modelCreatorLogo") or rel_creator.get("logo"),
         },
-        "evaluations": {
-            "intelligenceIndex": model.get("intelligenceIndex"),
-            "intelligenceIndexIsEstimated": is_estimated,
-            # AA 2026-10 改版后表格载荷不再含 codingIndex / agenticIndex,
-            # 保持字段存在(值为 None),前端据此自动隐藏对应列并重新归一综合分。
-            "codingIndex": model.get("codingIndex"),
-            "agenticIndex": model.get("agenticIndex"),
-            "terminalbenchHard": model.get("terminalbenchHard"),
-            # 新版字段名是 terminalBench21/terminalBench40(注意大小写)
-            "terminalbenchV21": model.get("terminalbenchV21") or model.get("terminalBench21"),
-            "terminalBench40": model.get("terminalBench40"),
-            "tau2": model.get("tau2"),
-            "tauBanking": model.get("tauBanking"),
-            "scicode": model.get("scicode"),
-            "lcr": model.get("lcr"),
-            "omniscience": model.get("omniscience"),
-            "omniscienceAccuracy": model.get("omniscienceAccuracy"),
-            "omniscienceNonHallucination": model.get("omniscienceNonHallucination"),
-            "ifbench": model.get("ifbench"),
-            "hle": model.get("hle"),
-            "gpqa": model.get("gpqa"),
-            "critpt": model.get("critpt"),
-            "apexAgents": model.get("apexAgents"),
-            "itbenchSre": model.get("itbenchSre"),
-            "gdpvalNormalized": model.get("gdpvalNormalized"),
-            "mmmuPro": model.get("mmmuPro"),
-        },
+        "evaluations": evaluations,
         # evalTokenCounts 在新载荷里也没有了,此时给 None 而不是 0,
         # 让前端区分「没有这项数据」与「评测规模为 0」。
         "evalStats": (
@@ -233,13 +325,9 @@ def normalize(model: dict[str, Any], release_index: dict[str, Any] | None = None
             "cacheHitPrice": model.get("cacheHitPrice"),
             "cacheWritePrice": model.get("cacheWritePrice"),
         },
-        "performance": {
-            "medianOutputTokensPerSecond": model.get("medianOutputTokensPerSecond"),
-            "medianTimeToFirstTokenSeconds": model.get("medianTimeToFirstTokenSeconds"),
-            "medianReasoningTimeSeconds": model.get("medianReasoningTimeSeconds"),
-        },
+        "performance": performance,
         "contextWindowTokens": model.get("contextWindowTokens"),
-        "totalParameters": model.get("totalParameters"),
+        "totalParameters": total_params,
         "activeParameters": model.get("activeParameters"),
         "paramClass": model.get("paramClass"),
         "priceClass": model.get("priceClass"),
@@ -248,21 +336,31 @@ def normalize(model: dict[str, Any], release_index: dict[str, Any] | None = None
         "licenseName": model.get("licenseName"),
         "huggingfaceUrl": model.get("huggingfaceUrl"),
         "openrouterApiId": model.get("openrouterApiId"),
+        # 2026-12 新载荷的逐项原始分(键为 benchmark slug),原样留存备查
+        "scores": model.get("scores"),
     }
+
+
+def _terminal_score(ev: dict[str, Any]) -> float | None:
+    """Terminal-Bench 取最新可用版本: 4.1 -> 4.0 -> 2.1 -> Hard,换回 0-100 口径。"""
+    for key in ("terminalBench41", "terminalBench40", "terminalbenchV21", "terminalbenchHard"):
+        v = ev.get(key)
+        if isinstance(v, (int, float)) and math.isfinite(v):
+            return v * 100
+    return None
 
 
 def _composite(model: dict[str, Any]) -> float | None:
     """Same composite formula as the front-end (int 35% / coding 25% / agentic 20% / terminal 20%)."""
     ev = model["evaluations"]
-    t = ev.get("terminalbenchV21")
-    if t is None:
-        t = ev.get("terminalbenchHard")
-    t100 = t * 100 if isinstance(t, (int, float)) else None
+    if ev.get("intelligenceIndex") is None:
+        # 没有智能指数的行不参与综合分(否则只有 Terminal 分的行会拿 TB 分冒充综合分)
+        return None
     dims = [
         (ev.get("intelligenceIndex"), 0.35),
         (ev.get("codingIndex"), 0.25),
         (ev.get("agenticIndex"), 0.20),
-        (t100, 0.20),
+        (_terminal_score(ev), 0.20),
     ]
     s = w = 0.0
     for v, wt in dims:
@@ -347,6 +445,59 @@ def update_stability(models: list[dict[str, Any]], now: str) -> None:
 MIN_EXPECTED_MODELS = 50
 
 
+def load_prev_snapshot() -> dict[str, dict[str, Any]]:
+    """上一份快照按 name 建索引:用于沿用旧 slug(保住 stability 资历档案)和回填 releaseDate。"""
+    path = DATA_DIR / "llms.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for m in data.get("models") or []:
+        if isinstance(m, dict) and m.get("name"):
+            out[m["name"]] = m
+    return out
+
+
+def restore_identity(models: list[dict[str, Any]], prev_by_name: dict[str, dict[str, Any]]) -> None:
+    """AA 2026-12 载荷不再给逐条 slug / releaseDate,这里从上一份快照续上:
+
+    - 同名模型直接沿用旧 slug,stability 里的 first_seen / deltas 才能接得上;
+    - 新模型用 release.slug + suffix 生成的候选 slug(归一化时已算好),撞车再加序号;
+    - releaseDate 从上一份快照回填;从未见过的新模型留空。
+    """
+    used: set[str] = set()
+    inherited = 0
+    for m in models:
+        old = prev_by_name.get(m.get("name") or "")
+        if old and old.get("slug"):
+            m["slug"] = old["slug"]
+            used.add(old["slug"])
+            inherited += 1
+            if not m.get("releaseDate") and old.get("releaseDate"):
+                m["releaseDate"] = old["releaseDate"]
+
+    fresh = deduped = 0
+    for m in models:
+        old = prev_by_name.get(m.get("name") or "")
+        if old and old.get("slug"):
+            continue
+        base = m.get("slug") or ""
+        slug, i = base, 2
+        while slug in used:
+            slug = f"{base}-{i}"
+            i += 1
+        m["slug"] = slug
+        used.add(slug)
+        fresh += 1
+        if slug != base:
+            deduped += 1
+    print(f"[fetch] identity: {inherited} slugs inherited from previous snapshot, "
+          f"{fresh} new ({deduped} deduped)")
+
+
 def main() -> int:
     print(f"[fetch] GET {PAGE_URL}")
     html = http_get(PAGE_URL).decode("utf-8", "ignore")
@@ -363,20 +514,18 @@ def main() -> int:
     print(f"[fetch] release index: {len(release_index['releases'])} releases, "
           f"{len(release_index['variants'])} variants")
 
+    prev_by_name = load_prev_snapshot()
     models = [normalize(m, release_index) for m in raw_models]
+    restore_identity(models, prev_by_name)
     now = datetime.now(timezone.utc).isoformat()
 
-    n = len(models) or 1
     coverage = {
         "releaseDate": sum(1 for m in models if m.get("releaseDate")),
+        "intelligenceIndex": sum(1 for m in models if m["evaluations"].get("intelligenceIndex") is not None),
         "codingIndex": sum(1 for m in models if m["evaluations"].get("codingIndex") is not None),
         "agenticIndex": sum(1 for m in models if m["evaluations"].get("agenticIndex") is not None),
-        "terminal": sum(
-            1
-            for m in models
-            if m["evaluations"].get("terminalbenchV21") is not None
-            or m["evaluations"].get("terminalbenchHard") is not None
-        ),
+        "terminal": sum(1 for m in models if _terminal_score(m["evaluations"]) is not None),
+        "scores": sum(1 for m in models if m.get("scores")),
         "evalStats": sum(1 for m in models if (m.get("evalStats") or {}).get("totalTokens")),
     }
     print("[fetch] field coverage: " + ", ".join(f"{k}={v}/{len(models)}" for k, v in coverage.items()))
@@ -384,6 +533,9 @@ def main() -> int:
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     llms_path = DATA_DIR / "llms.json"
+    # 先算 stability:它要和上一份 llms.json 对比,必须在覆盖写之前跑
+    # (之前在写完之后才调用,读到的永远是刚写入的新值,deltas 恒为 0)
+    update_stability(models, now)
     with open(llms_path, "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -395,8 +547,10 @@ def main() -> int:
                     "payload": "initialModels" if raw_models and "modelCreatorId" not in raw_models[0] else "models",
                     "field_coverage": coverage,
                     "note": (
-                        "AA 2026-10 改版后表格载荷不再包含 codingIndex/agenticIndex/evalTokenCounts,"
-                        "综合分按可用维度自动重新归一;deprecated 模型不再出现在源页面中。"
+                        "AA 2026-12 改版: 表格条目不再带 slug / releaseDate (版本在 release.slug + suffix,"
+                        "日期从上一份快照回填), 逐项评分挪进 scores map(evaluations 按映射表回填);"
+                        "智能指数升至 v5.0.2, 目前仅部分模型有分(无分模型 intelligenceIndex 为 null, 不参与综合排名);"
+                        "codingIndex / agenticIndex / evalTokenCounts 自 2026-10 起已不再提供。"
                     ),
                 },
                 "models": models,
@@ -407,7 +561,6 @@ def main() -> int:
     with open(DATA_DIR / "latest.json", "w", encoding="utf-8") as f:
         json.dump({"fetched_at": now, "model_count": len(models)}, f, ensure_ascii=False)
 
-    update_stability(models, now)
     print(f"[fetch] wrote {llms_path} ({llms_path.stat().st_size/1024/1024:.1f} MB) + stability.json")
     return 0
 

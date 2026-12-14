@@ -5,6 +5,7 @@
 - **智能程度** · **Terminal-Bench** · **数据成熟度** 为核心维度(源站若提供 Coding / Agentic 指数则自动补上)
 - 综合分 = 智能 35% + 编码 25% + Agentic 20% + Terminal-Bench 20%(缺失维度自动归一)
 - **维度自适应**:Artificial Analysis 于 2026-10 改版后,榜单表格载荷不再输出 `codingIndex` / `agenticIndex` / `evalTokenCounts`,页面会自动隐藏对应列与排序页签,综合分按实际可用维度重新归一,不做任何伪造填充
+- **2026-12 改版适配**:载荷条目不再带 `slug` / `releaseDate`(改为 `release.slug` + `suffix` 拼 slug、日期从上一份快照回填),逐项评分挪进 `scores` map(按 benchmark slug 映射回 `evaluations`);智能指数升级到 v5.0.2,仅部分模型有分,无智能指数的模型不参与综合排名;Terminal-Bench 按 4.1 → 4.0 → 2.1 → Hard 取最新可用版本
 - 默认展示 **Top 20**,可切换维度排序、展开更多
 - **纯实时模式**:榜单只展示实时源的原始数据,无任何手动填充条目
 

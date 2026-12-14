@@ -98,10 +98,12 @@ function* iterFlightRows(html) {
   }
 }
 function looksLikeModelList(list) {
-  return (
-    Array.isArray(list) && list.length >= 10 && list[0] && typeof list[0] === "object" &&
-    "slug" in list[0] && ("intelligenceIndex" in list[0] || "modelCreatorId" in list[0])
-  );
+  if (!(Array.isArray(list) && list.length >= 10 && list[0] && typeof list[0] === "object")) return false;
+  // 2026-10 版: slug + intelligenceIndex;更早: slug + modelCreatorId
+  if ("slug" in list[0] && ("intelligenceIndex" in list[0] || "modelCreatorId" in list[0])) return true;
+  // 2026-12 版: 条目不再带 slug(在 release.slug,档位在 suffix),逐项评分在 scores map
+  const rel = list[0].release;
+  return !!(rel && typeof rel === "object" && "slug" in rel && ("intelligenceIndex" in list[0] || "scores" in list[0]));
 }
 // 页面里有多份列表(表格 initialModels / 变体索引 models / releases),
 // 只认「含 slug 且含评分字段」且最长的那份。
@@ -171,12 +173,30 @@ function sumEvalTokens(ec) {
   }
   return s;
 }
+// 2026-12 版载荷: 条目无 slug,只有 release.slug + suffix(档位),拼一个候选 slug。
+function suffixSlug(sfx) {
+  if (!sfx) return "";
+  return String(sfx).split(",")[0].trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+function variantSlug(raw) {
+  if (raw.slug) return raw.slug;
+  const base = (raw.release && raw.release.slug) || "";
+  const s = suffixSlug(raw.suffix);
+  return s && s !== "max" ? `${base}-${s}` : base;
+}
+// 评测分读取: 快照/旧载荷在 evaluations(或顶层),2026-12 原始载荷在 scores map
+function rawEval(raw, key, scoreKey) {
+  if (raw.evaluations) return raw.evaluations[key] ?? null;
+  if (raw[key] != null) return raw[key];
+  return raw.scores && raw.scores[scoreKey] != null ? raw.scores[scoreKey] : null;
+}
 function normalize(raw) {
+  const evs = raw.evaluations || null;
   return {
     id: raw.id,
     name: raw.name,
     shortName: raw.shortName || raw.name,
-    slug: raw.slug,
+    slug: variantSlug(raw),
     releaseDate: raw.releaseDate,
     isReasoning: raw.isReasoning,
     deprecated: raw.deprecated === true,
@@ -191,24 +211,44 @@ function normalize(raw) {
       color: raw.modelCreatorColor || (raw.creator && raw.creator.color) || "#64748b",
     },
     evaluations: {
-      intelligenceIndex: raw.evaluations ? raw.evaluations.intelligenceIndex : raw.intelligenceIndex ?? null,
-      intelligenceIndexIsEstimated: raw.evaluations ? raw.evaluations.intelligenceIndexIsEstimated : raw.intelligenceIndexIsEstimated ?? null,
-      codingIndex: raw.evaluations ? raw.evaluations.codingIndex : raw.codingIndex ?? null,
-      agenticIndex: raw.evaluations ? raw.evaluations.agenticIndex : raw.agenticIndex ?? null,
-      terminalbenchHard: raw.evaluations ? raw.evaluations.terminalbenchHard : raw.terminalbenchHard ?? null,
+      intelligenceIndex: evs ? evs.intelligenceIndex : raw.intelligenceIndex ?? null,
+      intelligenceIndexIsEstimated: evs ? evs.intelligenceIndexIsEstimated : raw.intelligenceIndexIsEstimated ?? null,
+      codingIndex: evs ? evs.codingIndex : raw.codingIndex ?? null,
+      agenticIndex: evs ? evs.agenticIndex : raw.agenticIndex ?? null,
+      terminalbenchHard: rawEval(raw, "terminalbenchHard", "terminalbench-hard"),
       // 新版 AA 字段名是 terminalBench21(大小写不同),两版都兼容
-      terminalbenchV21: raw.evaluations
-        ? raw.evaluations.terminalbenchV21
-        : (raw.terminalbenchV21 ?? raw.terminalBench21 ?? null),
+      terminalbenchV21: rawEval(raw, "terminalbenchV21", "terminalbench-2-1") ?? (raw.terminalBench21 ?? null),
+      terminalBench40: rawEval(raw, "terminalBench40", "terminalbench-4-0"),
+      terminalBench41: rawEval(raw, "terminalBench41", "terminalbench-4-1"),
     },
     evalStats:
       (raw.evaluations && raw.evaluations.evalStats) ||
       raw.evalStats ||
       (raw.evalTokenCounts ? { totalTokens: sumEvalTokens(raw.evalTokenCounts), isEstimated: !!raw.intelligenceIndexIsEstimated } : null),
-    pricing: raw.pricing || null,
-    performance: raw.performance || null,
+    pricing:
+      raw.pricing ||
+      (raw.price1mInputTokens != null || raw.price1mOutputTokens != null
+        ? {
+            price1mInputTokens: raw.price1mInputTokens ?? null,
+            price1mOutputTokens: raw.price1mOutputTokens ?? null,
+            price1mBlended3To1: raw.price1mBlended0To3To1 ?? null,
+            cacheHitPrice: raw.cacheHitPrice ?? null,
+            cacheWritePrice: raw.cacheWritePrice ?? null,
+          }
+        : null),
+    performance:
+      raw.performance ||
+      (raw.outputSpeed != null || raw.timeToFirstToken != null
+        ? {
+            medianOutputTokensPerSecond: raw.outputSpeed ?? null,
+            medianTimeToFirstTokenSeconds: raw.timeToFirstToken ?? null,
+            medianReasoningTimeSeconds: raw.medianReasoningTimeSeconds ?? null,
+            timeToFirstAnswerTokenSeconds: raw.timeToFirstAnswerToken ?? null,
+          }
+        : null),
     contextWindowTokens: raw.contextWindowTokens ?? null,
-    totalParameters: raw.totalParameters ?? null,
+    // 2026-12 版只有 parameters(单位: 十亿 B),换算成绝对参数量
+    totalParameters: raw.totalParameters ?? (raw.parameters != null ? raw.parameters * 1e9 : null),
     activeParameters: raw.activeParameters ?? null,
     isOpenWeights: raw.isOpenWeights ?? null,
   };
@@ -217,14 +257,23 @@ function normalize(raw) {
 /* ---------------- 评分 ---------------- */
 function terminalScore(m) {
   const ev = m.evaluations;
-  const v21 = ev.terminalbenchV21;
-  const hard = ev.terminalbenchHard;
-  if (v21 != null && isFinite(v21)) return { v: v21 * 100, ver: "2.1" };
-  if (hard != null && isFinite(hard)) return { v: hard * 100, ver: "Hard" };
+  // Terminal-Bench 取最新可用版本: 4.1 -> 4.0 -> 2.1 -> Hard
+  const versions = [
+    ["terminalBench41", "4.1"],
+    ["terminalBench40", "4.0"],
+    ["terminalbenchV21", "2.1"],
+    ["terminalbenchHard", "Hard"],
+  ];
+  for (const [key, ver] of versions) {
+    const v = ev[key];
+    if (v != null && isFinite(v)) return { v: v * 100, ver };
+  }
   return { v: null, ver: null };
 }
 function compositeScore(m) {
   const ev = m.evaluations;
+  // 没有智能指数就没有综合分(否则只有 Terminal 分的行会拿 TB 分冒充综合分)
+  if (ev.intelligenceIndex == null || !isFinite(ev.intelligenceIndex)) return null;
   const t = terminalScore(m);
   const dims = [
     { v: ev.intelligenceIndex, w: 0.35 },
@@ -263,7 +312,7 @@ function maturityDimsOf(m) {
   const dims = [ev.intelligenceIndex];
   if (avail.codingIndex) dims.push(ev.codingIndex);
   if (avail.agenticIndex) dims.push(ev.agenticIndex);
-  dims.push(ev.terminalbenchV21 ?? ev.terminalbenchHard);
+  dims.push(ev.terminalBench41 ?? ev.terminalBench40 ?? ev.terminalbenchV21 ?? ev.terminalbenchHard);
   return dims;
 }
 function maturityScore(m) {
