@@ -190,14 +190,17 @@ function rawEval(raw, key, scoreKey) {
   if (raw[key] != null) return raw[key];
   return raw.scores && raw.scores[scoreKey] != null ? raw.scores[scoreKey] : null;
 }
-function normalize(raw) {
+function normalize(raw, snapIndex) {
   const evs = raw.evaluations || null;
+  const snapRec = snapIndex ? snapIndex.get(raw.name) : null;
   return {
     id: raw.id,
     name: raw.name,
     shortName: raw.shortName || raw.name,
-    slug: variantSlug(raw),
-    releaseDate: raw.releaseDate,
+    // 实时载荷(2026-12 起)没有 slug / releaseDate:用快照同名条目的补上,
+    // 保证实时与快照两种来源的稳定性档案匹配、日期展示一致
+    slug: raw.slug || (snapRec && snapRec.slug) || variantSlug(raw),
+    releaseDate: raw.releaseDate || (snapRec && snapRec.releaseDate) || null,
     isReasoning: raw.isReasoning,
     deprecated: raw.deprecated === true,
     estimated: raw.estimated === true,
@@ -506,7 +509,19 @@ async function loadData(forceLive = false) {
   // 合并 overrides
   let overlays = { models: [] };
   try { overlays = await fetchLocal(OVERRIDES); } catch (e) { console.warn("overrides unavailable", e); }
-  const merged = mergeOverlays(parsed.map(normalize), (overlays.models || []).map(normalize));
+  // 实时直抓的 AA 载荷(2026-12 起)已不含 slug / releaseDate,
+  // 拉一份快照按 name 建索引,给实时数据补齐 slug 与发布日期
+  let snapIndex = null;
+  if (source === "live") {
+    try {
+      const snap = await fetchLocal(SNAPSHOT);
+      snapIndex = new Map((snap.models || []).map((m) => [m.name, m]));
+    } catch (e) { /* 快照不可用时实时数据照常展示 */ }
+  }
+  const merged = mergeOverlays(
+    parsed.map((r) => normalize(r, snapIndex)),
+    (overlays.models || []).map((o) => normalize(o))
+  );
 
   // 先判定数据集支持哪些维度,再算成熟度(分母与列显隐都依赖它)
   state.dimsAvailable = computeAvailability(merged);
